@@ -1,0 +1,378 @@
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.__NOLI_FLY_UNLOAD) == "function" then pcall(env.__NOLI_FLY_UNLOAD) end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then return end
+
+local CFG = {
+	HitEndlag = 0.86,
+	ComboWindow = 1.85,
+	DashSpeed = 60,
+	LaunchUpVel = 72,
+	LaunchCooldown = 0.65,
+	WeakHitAnim = "92243093913547",
+}
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.CollisionGroup = "Killers"
+rayParams.RespectCanCollide = true
+rayParams.IgnoreWater = true
+
+local actorsMod, netMod, sprintMod, shiftMod
+local cachedActor, lastFilterRef, gui = nil, nil, nil
+local enabled, runtimeActive, unloaded, comboRunning = true, false, false, false
+local lastLaunchAt = 0
+local activeConns = {}
+local savedBtnPos = typeof(env.__NOLI_FLY_BTN_POS) == "UDim2" and env.__NOLI_FLY_BTN_POS or UDim2.new(0, 16, 0.5, -15)
+
+local function isValidNoliMatch()
+	local char = LocalPlayer.Character
+	if not char then return false end
+	local pf = Workspace:FindFirstChild("Players")
+	local killers = pf and pf:FindFirstChild("Killers")
+	if not killers or char.Parent ~= killers then return false end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not (hum and hum.Health > 0) then return false end
+	local map = Workspace:FindFirstChild("Map")
+	local ingame = map and map:FindFirstChild("Ingame")
+	if not (ingame and ingame:FindFirstChild("Map")) then return false end
+
+	local name = char.Name:lower()
+	local disp = tostring(char:GetAttribute("ActorDisplayName") or char:GetAttribute("CharacterName") or ""):lower()
+	if name:find("racing", 1, true) or disp:find("racing", 1, true) or char.Name:sub(1, 1) == "#" then
+		return false
+	end
+	return name == "noli" or disp == "noli"
+end
+
+local function updateRayFilter()
+	local ref = Workspace:FindFirstChild("Players") or LocalPlayer.Character
+	if ref and ref ~= lastFilterRef then
+		lastFilterRef = ref
+		rayParams.FilterDescendantsInstances = { ref }
+	end
+end
+
+local function getActor(char)
+	if cachedActor and cachedActor.Rig == char then return cachedActor end
+	if not actorsMod then
+		local ok, mod = pcall(function() return require(ReplicatedStorage.Modules.Gameplay.Actors) end)
+		if ok and type(mod) == "table" then actorsMod = mod end
+	end
+	local list = actorsMod and actorsMod.CurrentActors
+	if type(list) ~= "table" then return nil end
+	local act = list[LocalPlayer]
+	if type(act) ~= "table" then
+		for _, v in pairs(list) do
+			if type(v) == "table" and (v.Player == LocalPlayer or v.Rig == char) then
+				act = v
+				break
+			end
+		end
+	end
+	cachedActor = type(act) == "table" and act or nil
+	return cachedActor
+end
+
+local function getNetwork()
+	if not netMod then
+		local ok, mod = pcall(function() return require(ReplicatedStorage.Modules.Network.Network) end)
+		if ok and type(mod) == "table" then netMod = mod end
+	end
+	return netMod
+end
+
+local function setShiftLock(state)
+	if not shiftMod then
+		local ok, mod = pcall(function() return require(ReplicatedStorage.Systems.Player.Game.SmoothShiftLock) end)
+		if ok and type(mod) == "table" then shiftMod = mod end
+	end
+	if not shiftMod then return false end
+	local wasEnabled = false
+	pcall(function()
+		if type(shiftMod.IsEnabled) == "function" then wasEnabled = shiftMod:IsEnabled() == true end
+	end)
+	if wasEnabled ~= state then
+		pcall(function()
+			if type(shiftMod.ToggleShiftLock) == "function" then shiftMod:ToggleShiftLock(state)
+			elseif type(shiftMod.SetEnabled) == "function" then shiftMod:SetEnabled(state)
+			elseif not state and type(shiftMod.Disable) == "function" then shiftMod:Disable()
+			elseif state and type(shiftMod.Enable) == "function" then shiftMod:Enable() end
+		end)
+	end
+	return wasEnabled
+end
+
+local function enableSprint()
+	if not sprintMod then
+		local ok, mod = pcall(function() return require(ReplicatedStorage.Systems.Character.Game.Sprinting) end)
+		if ok and type(mod) == "table" then sprintMod = mod end
+	end
+	if not sprintMod then return end
+	pcall(function()
+		sprintMod.IsSprinting = true
+		if sprintMod.__sprintedEvent and type(sprintMod.__sprintedEvent.Fire) == "function" then
+			sprintMod.__sprintedEvent:Fire(true)
+		end
+	end)
+end
+
+local function isOnRampOrStairs(root)
+	updateRayFilter()
+	local pos = root.Position
+
+	local down = Workspace:Raycast(pos, Vector3.new(0, -6.5, 0), rayParams)
+	if down and down.Normal.Y < 0.965 and down.Normal.Y > 0.25 then return true end
+
+	local vel = root.AssemblyLinearVelocity
+	local flat = Vector3.new(vel.X, 0, vel.Z)
+	local dir = flat.Magnitude > 2 and flat.Unit or root.CFrame.LookVector
+	dir = Vector3.new(dir.X, 0, dir.Z)
+	if dir.Magnitude < 0.01 then return false end
+	dir = dir.Unit
+
+	local lowHit = Workspace:Raycast(pos - Vector3.new(0, 1.9, 0), dir * 4.2, rayParams)
+	if lowHit then
+		if lowHit.Normal.Y > 0.15 and lowHit.Normal.Y < 0.965 then return true end
+		if not Workspace:Raycast(pos + Vector3.new(0, 0.8, 0), dir * 4.5, rayParams) then return true end
+	end
+	return false
+end
+
+local function applyFlyLaunch(root, dirHint)
+	local now = os.clock()
+	if now - lastLaunchAt < CFG.LaunchCooldown then return end
+	lastLaunchAt = now
+
+	local v = root.AssemblyLinearVelocity
+	local horiz = Vector3.new(v.X, 0, v.Z)
+	if horiz.Magnitude < CFG.DashSpeed * 0.65 then
+		local d = dirHint or root.CFrame.LookVector
+		local f = Vector3.new(d.X, 0, d.Z)
+		horiz = (f.Magnitude > 0.01 and f.Unit or Vector3.new(0, 0, -1)) * CFG.DashSpeed
+	end
+	root.AssemblyLinearVelocity = Vector3.new(horiz.X, math.max(v.Y, CFG.LaunchUpVel), horiz.Z)
+end
+
+local function runComboFlySequence(char)
+	if comboRunning or not (runtimeActive and enabled) then return end
+	comboRunning = true
+
+	task.spawn(function()
+		local wasShift = setShiftLock(false)
+		enableSprint()
+
+		task.wait(CFG.HitEndlag)
+		if not (runtimeActive and enabled and char and char.Parent) then
+			if wasShift then setShiftLock(true) end
+			comboRunning = false
+			return
+		end
+
+		local root = char.PrimaryPart or char:FindFirstChild("HumanoidRootPart")
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		local actor = getActor(char)
+		local net = getNetwork()
+		if not (root and hum and actor and net) then
+			if wasShift then setShiftLock(true) end
+			comboRunning = false
+			return
+		end
+
+		local deadline = os.clock() + CFG.ComboWindow
+		local triggered = false
+		while runtimeActive and enabled and os.clock() < deadline do
+			if char:GetAttribute("VoidRushState") == "Dashing" then
+				triggered = true
+				break
+			end
+			if isOnRampOrStairs(root) then
+				local cam = Workspace.CurrentCamera
+				local look = cam and cam.CFrame.LookVector or root.CFrame.LookVector
+				local backDir = Vector3.new(-look.X, 0, -look.Z)
+				if backDir.Magnitude > 0.01 then hum:Move(backDir.Unit) end
+
+				enableSprint()
+				if type(actor.HeldAbilities) == "table" then actor.HeldAbilities.VoidRush = true end
+				pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "VoidRush") end)
+				triggered = true
+				break
+			end
+			RunService.Heartbeat:Wait()
+		end
+
+		if triggered then
+			local dashWait = os.clock() + 0.65
+			while runtimeActive and enabled and os.clock() < dashWait do
+				if char:GetAttribute("VoidRushState") == "Dashing" then
+					local cam = Workspace.CurrentCamera
+					applyFlyLaunch(root, cam and cam.CFrame.LookVector)
+					break
+				end
+				RunService.Heartbeat:Wait()
+			end
+		end
+
+		task.delay(0.35, function()
+			if wasShift then setShiftLock(true) end
+		end)
+		comboRunning = false
+	end)
+end
+
+local function buildToggle()
+	local parent = (typeof(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+	gui = Instance.new("ScreenGui")
+	gui.Name = "__NOLI_FlyTechToggle"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 50
+	gui.Parent = parent
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.fromOffset(82, 30)
+	btn.Position = savedBtnPos
+	btn.BackgroundColor3 = Color3.fromRGB(20, 14, 30)
+	btn.BackgroundTransparency = 0.15
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 12
+	btn.AutoButtonColor = false
+	btn.Parent = gui
+
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+	local stroke = Instance.new("UIStroke", btn)
+	stroke.Thickness = 1.5
+
+	local function refreshVisual()
+		btn.Text = enabled and "FLY: ON" or "FLY: OFF"
+		btn.TextColor3 = enabled and Color3.fromRGB(190, 120, 255) or Color3.fromRGB(165, 165, 175)
+		stroke.Color = enabled and Color3.fromRGB(145, 55, 235) or Color3.fromRGB(100, 100, 110)
+	end
+	refreshVisual()
+
+	local activeInput, startInputPos, startBtnPos, dragging = nil, nil, nil, false
+
+	activeConns[#activeConns + 1] = btn.InputBegan:Connect(function(input)
+		if activeInput then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			activeInput = input
+			startInputPos = input.Position
+			startBtnPos = Vector2.new(btn.AbsolutePosition.X, btn.AbsolutePosition.Y)
+			dragging = false
+		end
+	end)
+
+	activeConns[#activeConns + 1] = UserInputService.InputChanged:Connect(function(input)
+		if not activeInput then return end
+		local isTouch = input == activeInput
+		local isMouse = activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement
+		if not (isTouch or isMouse) then return end
+
+		local dx, dy = input.Position.X - startInputPos.X, input.Position.Y - startInputPos.Y
+		if not dragging and (dx * dx + dy * dy) >= 144 then dragging = true end
+		if dragging then
+			local cam = Workspace.CurrentCamera
+			local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+			savedBtnPos = UDim2.fromOffset(
+				math.clamp(startBtnPos.X + dx, 4, vp.X - btn.AbsoluteSize.X - 4),
+				math.clamp(startBtnPos.Y + dy, 4, vp.Y - btn.AbsoluteSize.Y - 4)
+			)
+			env.__NOLI_FLY_BTN_POS = savedBtnPos
+			btn.Position = savedBtnPos
+		end
+	end)
+
+	activeConns[#activeConns + 1] = UserInputService.InputEnded:Connect(function(input)
+		if input ~= activeInput then return end
+		if not dragging then
+			enabled = not enabled
+			refreshVisual()
+		end
+		activeInput, dragging = nil, false
+	end)
+end
+
+local function stopRuntime()
+	if not runtimeActive then return end
+	runtimeActive = false
+	comboRunning, cachedActor = false, nil
+	for _, c in ipairs(activeConns) do pcall(function() c:Disconnect() end) end
+	table.clear(activeConns)
+	if gui then pcall(function() gui:Destroy() end) end
+	gui = nil
+end
+
+local function startRuntime()
+	if runtimeActive or unloaded then return end
+	runtimeActive = true
+	comboRunning, cachedActor = false, nil
+	buildToggle()
+
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local animator = hum and hum:FindFirstChildOfClass("Animator")
+
+	if animator then
+		activeConns[#activeConns + 1] = animator.AnimationPlayed:Connect(function(track)
+			if not (runtimeActive and enabled) then return end
+			local anim = track and track.Animation
+			if anim and tostring(anim.AnimationId):find(CFG.WeakHitAnim, 1, true) then
+				runComboFlySequence(LocalPlayer.Character)
+			end
+		end)
+	end
+
+	local tempUI = LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer.PlayerGui:FindFirstChild("TemporaryUI")
+	if tempUI then
+		activeConns[#activeConns + 1] = tempUI.DescendantAdded:Connect(function(obj)
+			if not (runtimeActive and enabled) then return end
+			if obj.Name == "Title" and obj:IsA("TextLabel") then
+				activeConns[#activeConns + 1] = obj:GetPropertyChangedSignal("Text"):Connect(function()
+					if runtimeActive and enabled and obj.Text:lower():find("charge again", 1, true) then
+						runComboFlySequence(LocalPlayer.Character)
+					end
+				end)
+			end
+		end)
+	end
+
+	activeConns[#activeConns + 1] = RunService.RenderStepped:Connect(function()
+		if not (runtimeActive and enabled) then return end
+		local c = LocalPlayer.Character
+		if not c or c:GetAttribute("VoidRushState") ~= "Dashing" then return end
+
+		local root = c.PrimaryPart or c:FindFirstChild("HumanoidRootPart")
+		local h = c:FindFirstChildOfClass("Humanoid")
+		if not (root and h) then return end
+
+		if h.FloorMaterial ~= Enum.Material.Air and isOnRampOrStairs(root) then
+			local cam = Workspace.CurrentCamera
+			applyFlyLaunch(root, cam and cam.CFrame.LookVector)
+		end
+	end)
+end
+
+task.spawn(function()
+	while not unloaded do
+		if isValidNoliMatch() then
+			if not runtimeActive then startRuntime() end
+		else
+			if runtimeActive then stopRuntime() end
+		end
+		task.wait(0.4)
+	end
+end)
+
+env.__NOLI_FLY_UNLOAD = function()
+	if unloaded then return end
+	unloaded = true
+	stopRuntime()
+	env.__NOLI_FLY_UNLOAD = nil
+end
