@@ -14,6 +14,7 @@ local CFG = {
 	HitEndlag = 0.86,
 	ComboWindow = 1.85,
 	DashSpeed = 60,
+	MaxDashMult = 7.5,
 	LaunchUpVel = 72,
 	LaunchCooldown = 0.65,
 	WeakHitAnim = "92243093913547",
@@ -257,16 +258,42 @@ local function buildToggle()
 	end
 	refreshVisual()
 
-	local activeInput, startInputPos, startBtnPos, dragging = nil, nil, nil, false
+	local activeInput, stateConn, startInputPos, startBtnPos, dragging = nil, nil, nil, nil, false
+
+	local function endActiveInput(fireClick)
+		if not activeInput then return end
+		local wasDrag = dragging
+		if stateConn then
+			pcall(function() stateConn:Disconnect() end)
+			stateConn = nil
+		end
+		activeInput, dragging = nil, false
+		if fireClick and not wasDrag then
+			enabled = not enabled
+			refreshVisual()
+		end
+	end
 
 	activeConns[#activeConns + 1] = btn.InputBegan:Connect(function(input)
-		if activeInput then return end
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			activeInput = input
-			startInputPos = input.Position
-			startBtnPos = Vector2.new(btn.AbsolutePosition.X, btn.AbsolutePosition.Y)
-			dragging = false
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		if activeInput then
+			local st = activeInput.UserInputState
+			if st ~= Enum.UserInputState.Begin and st ~= Enum.UserInputState.Change then
+				endActiveInput(false)
+			else
+				return
+			end
 		end
+		activeInput = input
+		startInputPos = input.Position
+		startBtnPos = Vector2.new(btn.AbsolutePosition.X, btn.AbsolutePosition.Y)
+		dragging = false
+		stateConn = input.Changed:Connect(function()
+			if input ~= activeInput then return end
+			local st = input.UserInputState
+			if st == Enum.UserInputState.End then endActiveInput(true)
+			elseif st == Enum.UserInputState.Cancel then endActiveInput(false) end
+		end)
 	end)
 
 	activeConns[#activeConns + 1] = UserInputService.InputChanged:Connect(function(input)
@@ -290,12 +317,7 @@ local function buildToggle()
 	end)
 
 	activeConns[#activeConns + 1] = UserInputService.InputEnded:Connect(function(input)
-		if input ~= activeInput then return end
-		if not dragging then
-			enabled = not enabled
-			refreshVisual()
-		end
-		activeInput, dragging = nil, false
+		if input == activeInput then endActiveInput(true) end
 	end)
 end
 
@@ -347,6 +369,15 @@ local function startRuntime()
 		if not (runtimeActive and enabled) then return end
 		local c = LocalPlayer.Character
 		if not c or c:GetAttribute("VoidRushState") ~= "Dashing" then return end
+
+		local actor = getActor(c)
+		if actor and type(actor.HeldAbilities) == "table" and actor.HeldAbilities.VoidRush then
+			local sm = c:FindFirstChild("SpeedMultipliers")
+			local vr = sm and sm:FindFirstChild("VoidRushDash")
+			if vr and vr.Value < CFG.MaxDashMult then
+				vr.Value = CFG.MaxDashMult
+			end
+		end
 
 		local root = c.PrimaryPart or c:FindFirstChild("HumanoidRootPart")
 		local h = c:FindFirstChildOfClass("Humanoid")
